@@ -1,7 +1,7 @@
 import { withProjectLock } from '@/lib/project-lock'
 import { promises as fs } from 'fs'
 import * as path from 'path'
-import { exec } from 'child_process'
+import { exec, execFile } from 'child_process'
 import { promisify } from 'util'
 import { prisma } from './db'
 import { writeSecretFile } from './secret-file'
@@ -57,6 +57,7 @@ import { NEW_PROJECT_AUTH_ENV, newProjectAuth } from './new-project-auth'
 import { projectDomainOf } from './project-domain'
 
 const execAsync = promisify(exec)
+const execFileAsync = promisify(execFile)
 
 // Helper functions for generating secure defaults
 function generateRandomString(length: number): string {
@@ -158,33 +159,55 @@ export async function initializeSupabaseCore() {
   const coreDir = getCoreBasePath()
   const projectsDir = getProjectsBasePath()
 
-  try {
-    // Check if directories already exist
-    const coreExists = await fs.access(coreDir).then(() => true).catch(() => false)
-    const projectsExists = await fs.access(projectsDir).then(() => true).catch(() => false)
+  return withProjectLock('supabase-core', async () => {
+    try {
+      const coreComposeFile = path.join(coreDir, 'docker', 'docker-compose.yml')
+      const coreTemplateExists = await fs.access(coreComposeFile).then(() => true).catch(() => false)
+      const projectsExists = await fs.access(projectsDir).then(() => true).catch(() => false)
 
-    // Create supabase-projects directory if it doesn't exist
-    if (!projectsExists) {
-      await fs.mkdir(projectsDir, { recursive: true })
+      if (!projectsExists) {
+        await fs.mkdir(projectsDir, { recursive: true })
+      }
+
+      // A mounted data volume can create coreDir before the repository is cloned.
+      // Check for the template project creation actually needs, not just the directory.
+      if (!coreTemplateExists) {
+        const coreDirExists = await fs.access(coreDir).then(() => true).catch(() => false)
+        if (coreDirExists && (await fs.readdir(coreDir)).length > 0) {
+          throw new Error(`Supabase core directory exists but has no Docker template: ${coreDir}`)
+        }
+
+        const repoUrl = process.env.SUPABASE_CORE_REPO_URL || 'https://github.com/supabase/supabase'
+        const parentDir = path.dirname(coreDir)
+        await fs.mkdir(parentDir, { recursive: true })
+        const temporaryDir = await fs.mkdtemp(path.join(parentDir, '.supabase-core-'))
+        const checkoutDir = path.join(temporaryDir, 'checkout')
+
+        try {
+          // Clone outside coreDir so failed clones can be retried without leaving a
+          // partial checkout, and pass the URL as an argument rather than shell text.
+          await execFileAsync('git', ['clone', '--depth', '1', '--', repoUrl, checkoutDir])
+          const clonedComposeFile = path.join(checkoutDir, 'docker', 'docker-compose.yml')
+          await fs.access(clonedComposeFile)
+
+          if (coreDirExists) await fs.rmdir(coreDir)
+          await fs.rename(checkoutDir, coreDir)
+        } finally {
+          await fs.rm(temporaryDir, { recursive: true, force: true })
+        }
+      }
+
+      const templateAvailable = await fs.access(coreComposeFile).then(() => true).catch(() => false)
+      if (!templateAvailable) {
+        throw new Error(`Supabase core template is missing: ${coreComposeFile}`)
+      }
+
+      return { success: true }
+    } catch (error) {
+      console.error('Failed to initialize Supabase core:', error)
+      return { success: false, error: error instanceof Error ? error.message : 'Unknown error' }
     }
-
-    // Clone repository if supabase-core doesn't exist
-    if (!coreExists) {
-      const repoUrl = process.env.SUPABASE_CORE_REPO_URL || 'https://github.com/supabase/supabase'
-
-      // Use shallow clone for faster download.
-      // Clone to the ABSOLUTE core path (DATA_PATH/core in production) so it
-      // matches where createProject() reads /data/core/docker from. Cloning to
-      // a bare relative name would land in the container CWD and never be found.
-      await fs.mkdir(path.dirname(coreDir), { recursive: true })
-      await execAsync(`git clone --depth 1 ${repoUrl} "${coreDir}"`)
-    }
-
-    return { success: true }
-  } catch (error) {
-    console.error('Failed to initialize Supabase core:', error)
-    return { success: false, error: error instanceof Error ? error.message : 'Unknown error' }
-  }
+  })
 }
 
 export async function createProject(
@@ -220,6 +243,12 @@ export async function createProject(
     const requestedOptional = requestedRaw as OptionalService[]
     const passwordError = options.databasePassword ? databasePasswordError(options.databasePassword) : null
     if (passwordError) return { success: false, error: passwordError }
+
+    const coreInitialization = await initializeSupabaseCore()
+    if (!coreInitialization.success) {
+      return { success: false, error: `Failed to initialize Supabase core: ${coreInitialization.error}` }
+    }
+
     // Generate unique slug
     const timestamp = Date.now()
     // Two projects of one name must not share an address: the later one gets `name-2`.
@@ -246,13 +275,7 @@ export async function createProject(
     // Copy docker folder from supabase-core
     await fs.mkdir(projectDir, { recursive: true })
 
-    // Use cross-platform copy command
-    const isWindows = process.platform === 'win32'
-    const copyCommand = isWindows
-      ? `xcopy "${coreDockerDir}" "${path.join(projectDir, 'docker')}" /E /I /H /K`
-      : `cp -r "${coreDockerDir}" "${projectDir}/"`
-
-    await execAsync(copyCommand)
+    await fs.cp(coreDockerDir, path.join(projectDir, 'docker'), { recursive: true })
 
     // Customize docker-compose.yml with unique container names
     const dockerComposeFile = path.join(projectDir, 'docker', 'docker-compose.yml')
